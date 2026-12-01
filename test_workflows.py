@@ -1,6 +1,7 @@
 """Offline regression checks for paid actions, the public API shape and instance transitions."""
 
 import unittest
+import sqlite3
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Event
@@ -100,7 +101,8 @@ class WorkflowTests(unittest.TestCase):
         with TemporaryDirectory() as folder, patch.object(core, "APP_DIR", Path(folder)):
             result = core.try_grab(api, args, groups, log=lambda _: None)
         self.assertEqual(result["machine_id"], "eligible")
-        api.create_payg.assert_called_once_with("eligible", 1, "img", "")
+        self.assertEqual(api.create_payg.call_args.args, ("eligible", 1, "img", ""))
+        self.assertRegex(api.create_payg.call_args.kwargs["instance_name"], r"^GPUDesk-[0-9a-f]{12}$")
 
     def test_authenticated_frontend_contract(self):
         api = core.AutoDL("fixture", sub_user=True)
@@ -135,7 +137,8 @@ class WorkflowTests(unittest.TestCase):
         with TemporaryDirectory() as folder, patch.object(core, "APP_DIR", Path(folder)):
             result = watch_clone(api, settings, Event(), lambda _: None, lambda _: None)
         self.assertEqual(result["uuid"], "new-instance")
-        api.clone_payg.assert_called_once_with(source, snapshot, "target", 2, True, 0)
+        self.assertEqual(api.clone_payg.call_args.args, (source, snapshot, "target", 2, True, 0))
+        self.assertRegex(api.clone_payg.call_args.kwargs["instance_name"], r"^GPUDesk-[0-9a-f]{12}$")
         self.assertFalse(matching_host(dict(selected, region_sign="wrong"), source, snapshot, ["region-1"], settings))
         api.power.assert_not_called()
 
@@ -152,12 +155,13 @@ class WorkflowTests(unittest.TestCase):
         with patch.object(api, "_call", return_value="new") as call:
             source = dict(vm(), private_image_uuid="priv")
             snapshot = {"image": {"image_type": "private"}}
-            self.assertEqual(api.clone_payg(source, snapshot, "target", 2, True, 1024 ** 3), "new")
+            self.assertEqual(api.clone_payg(source, snapshot, "target", 2, True, 1024 ** 3, "Ticket"), "new")
         args, kwargs = call.call_args
         self.assertEqual(args, ("POST", "/order/instance/clone/payg"))
         body = kwargs["json"]
         self.assertEqual(body["instance_uuid"], "instance-1")
         self.assertEqual(body["instance_info"]["private_image_uuid"], "priv")
+        self.assertEqual(body["instance_info"]["instance_name"], "Ticket")
         self.assertTrue(body["instance_info"]["copy_data_disk_after_clone"])
         self.assertEqual(body["price_info"]["expand_data_disk"], 1024 ** 3)
         self.assertEqual(body["price_info"]["num"], 2)
@@ -210,6 +214,63 @@ class WorkflowTests(unittest.TestCase):
         with patch.object(core, "order_guard", side_effect=core.OrderBusy):
             self.assertIsNone(core.try_grab(api, args, groups, log=lambda _: None))
         api.create_payg.assert_not_called()
+
+    def test_unknown_paid_request_resolves_only_on_exact_instance_match(self):
+        api = unittest.mock.Mock()
+        api.gpu_table.return_value = {"A800": {"idle": 1}}
+        api.machines.return_value = [{"machine_id": "target", "payg_price": 1000}]
+        api.create_payg.side_effect = requests.Timeout
+        args = SimpleNamespace(gpu="A800", num=1, dry_run=False, region=None, max_price=2,
+                               image="img", private_image="")
+        groups = {"zone": ("测试区", ["zone"])}
+        with TemporaryDirectory() as folder, patch.object(core, "APP_DIR", Path(folder)):
+            with self.assertRaises(core.OrderUncertain):
+                core.try_grab(api, args, groups, log=lambda _: None)
+            record = core.pending_order()
+            name = api.create_payg.call_args.kwargs["instance_name"]
+            self.assertEqual(record["name"], name)
+            match = dict(vm("starting"), name=name, machine_id="target")
+            api.instances.return_value = [dict(match, req_gpu_amount=2), dict(match, machine_id="other")]
+            self.assertEqual(core.reconcile_pending_order(api)[0], "waiting")
+            self.assertEqual(core.pending_order(), record)
+            api.instances.return_value.append(match)
+            self.assertEqual(core.reconcile_pending_order(api)[0], "resolved")
+            api.instances.assert_called_with(name=name)
+            self.assertIsNone(core.pending_order())
+        api.create_payg.assert_called_once()
+
+    def test_legacy_marker_requires_manual_resolution(self):
+        with TemporaryDirectory() as folder, patch.object(core, "APP_DIR", Path(folder)):
+            db = sqlite3.connect(Path(folder) / "orders.sqlite3")
+            with db:
+                db.execute("CREATE TABLE pending_order (id INTEGER PRIMARY KEY)")
+                db.execute("INSERT INTO pending_order VALUES (1)")
+            db.close()
+            api = unittest.mock.Mock()
+            self.assertEqual(core.reconcile_pending_order(api)[0], "legacy")
+            api.instances.assert_not_called()
+            self.assertEqual(core.pending_order(), {})
+            core.clear_pending_order({})
+            self.assertIsNone(core.pending_order())
+
+    def test_reconciliation_does_not_clear_a_replaced_pending_order(self):
+        api = unittest.mock.Mock()
+        old = core.new_order_record("clone", "target", "A800", 1, "source")
+        latest = core.new_order_record("rent", "other", "RTX 5090", 2)
+
+        def record_timeout(record):
+            with self.assertRaises(core.OrderUncertain):
+                core.order_guard(unittest.mock.Mock(side_effect=requests.Timeout), record)
+
+        def match_replaced_order(_record, _item):
+            core.clear_pending_order(old)
+            record_timeout(latest)
+
+        with TemporaryDirectory() as folder, patch.object(core, "APP_DIR", Path(folder)):
+            record_timeout(old)
+            api.instances.return_value = [dict(vm("running"), name=old["name"], machine_id="target")]
+            self.assertEqual(core.reconcile_pending_order(api, match_replaced_order)[0], "changed")
+            self.assertEqual(core.pending_order(), latest)
 
 
 if __name__ == "__main__":

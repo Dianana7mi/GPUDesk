@@ -6,7 +6,7 @@ from threading import Lock
 
 import requests
 
-from gpuhawk_core import ApiError, OrderBusy, order_guard, positive_int, stock_rejected
+from gpuhawk_core import ApiError, OrderBusy, new_order_record, order_guard, positive_int, stock_rejected
 
 
 GIB = 1024 ** 3
@@ -179,12 +179,14 @@ def watch_clone(api, settings, stop, report, log, coordinator=None):
                         ):
                             raise RuntimeError("源实例地区或数据盘配置已变更，请重新加载后确认。")
                         log(f"发现 {machine.get('machine_alias') or machine_id}，GPU ¥{hourly:.3f}/时，正在提交克隆。")
+                        record = new_order_record("clone", machine_id, settings.gpu, settings.num, settings.source_uuid)
 
                         def submit():
                             if stop.is_set():
                                 return None
                             data = api.clone_payg(
-                                current, snapshot, machine_id, settings.num, settings.copy_data, settings.expansion
+                                current, snapshot, machine_id, settings.num, settings.copy_data, settings.expansion,
+                                instance_name=record["name"],
                             )
                             if isinstance(data, dict):
                                 data = data.get("instance_uuid") or data.get("uuid")
@@ -192,7 +194,7 @@ def watch_clone(api, settings, stop, report, log, coordinator=None):
                                 raise ValueError("克隆请求未返回新实例 ID")
                             return data
 
-                        uuid = order_guard(submit)
+                        uuid = order_guard(submit, record)
                         if uuid is None:
                             return None
                         coordinator.inflight[settings.source_uuid] = uuid

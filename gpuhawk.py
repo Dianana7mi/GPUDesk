@@ -152,6 +152,37 @@ class TokenWorker(QThread):
             self.failed.emit(str(exc))
 
 
+class PendingOrderWorker(QThread):
+    done = Signal(str, str)
+
+    def __init__(self, token, sub_user, coordinator):
+        super().__init__()
+        self.token, self.sub_user, self.coordinator = token, sub_user, coordinator
+
+    def run(self):
+        try:
+            if self.token:
+                api = core.AutoDL(self.token, self.sub_user)
+                with api.s:
+                    result = core.reconcile_pending_order(api, self.record_clone)
+            else:
+                result = core.reconcile_pending_order()
+        except core.AuthError:
+            result = ("auth", "查询订单需要有效的 AutoDL 登录 Token。")
+        except core.OrderBusy:
+            result = ("retry", "另一个任务正在提交订单，稍后继续核对。")
+        except (core.ApiError, requests.RequestException, ValueError):
+            result = ("retry", "暂时无法读取 AutoDL 实例列表，稍后继续核对。")
+        except (OSError, sqlite3.Error):
+            result = ("error", "无法读取待核对记录，请检查 GPUDesk 数据目录。")
+        self.done.emit(*result)
+
+    def record_clone(self, record, instance):
+        if source := record.get("source_uuid"):
+            with self.coordinator.lock:
+                self.coordinator.inflight[source] = instance["uuid"]
+
+
 def emit_mornai(signal) -> None:
     """晨涧云云主机、云容器各一张表，按 (平台, 类型, 表) 发出去。"""
     api = core.MornAI()
@@ -635,6 +666,7 @@ class MainWindow(FluentWindow):
         self.total_rounds = 0
         self._workers: list[QThread] = []
         self._quitting = False
+        self._pending_worker = None
 
         self.grab_page = self._build_grab_page()
         self.settings_page = self._build_settings_page()
@@ -646,6 +678,7 @@ class MainWindow(FluentWindow):
         )
         self.confetti = Confetti(self)
         self._render_timer = QTimer(self, singleShot=True, interval=150, timeout=self._render_table)
+        self._order_timer = QTimer(self, singleShot=True, interval=30000, timeout=self._query_pending_order)
         self._build_tray()
         self._load_settings()
         self._style_numbers()
@@ -655,6 +688,7 @@ class MainWindow(FluentWindow):
             self._check_token()
         else:
             self.stat_acct.set("未设置")
+        self._query_pending_order()
 
     # ---------------- 抢卡页
 
@@ -941,9 +975,20 @@ class MainWindow(FluentWindow):
         root.addWidget(email)
 
         orders = section(GroupHeaderCardWidget(page), "租用记录")
-        clear = PushButton(FIF.SYNC, "清除待确认状态")
-        clear.clicked.connect(self._clear_pending)
-        orders.addGroup(FIF.HISTORY, "待确认订单", "仅在平台实例列表和账单均已核对后清除", clear)
+        self.pending_status = BodyLabel("正在读取待核对记录…")
+        self.pending_status.setWordWrap(True)
+        self.pending_status.setMaximumWidth(460)
+        orders.addGroup(FIF.HISTORY, "订单核对状态", "订单结果未知时自动查询 AutoDL 实例列表", self.pending_status)
+        self.check_pending_btn = PushButton(FIF.SYNC, "立即查询")
+        self.check_pending_btn.clicked.connect(self._query_pending_order)
+        self.clear_pending_btn = PushButton("手动清除")
+        self.clear_pending_btn.clicked.connect(self._clear_pending)
+        order_actions = QWidget()
+        action_layout = QHBoxLayout(order_actions)
+        action_layout.setContentsMargins(0, 0, 0, 0)
+        action_layout.addWidget(self.check_pending_btn)
+        action_layout.addWidget(self.clear_pending_btn)
+        orders.addGroup(FIF.INFO, "待核对订单", "手动清除前请核对 AutoDL 实例列表和账单", order_actions)
         root.addWidget(orders)
 
         other = section(GroupHeaderCardWidget(page), "外观")
@@ -1179,18 +1224,56 @@ class MainWindow(FluentWindow):
         self.log(f"{title} · {detail}")
         self.toast("success" if ok else "error", title, detail)
 
+    def _query_pending_order(self, *_):
+        if self._quitting or self._pending_worker is not None:
+            return
+        self._order_timer.stop()
+        self.pending_status.setText("正在核对订单…")
+        self.check_pending_btn.setEnabled(False)
+        self.clear_pending_btn.setEnabled(False)
+        worker = PendingOrderWorker(self.token, self.sub_user_sw.isChecked(), self.instance_page.clone_coordinator)
+        self._pending_worker = worker
+        worker.done.connect(self._on_pending_order_checked)
+        worker.finished.connect(self._on_pending_worker_finished)
+        self._run(worker)
+
+    def _on_pending_order_checked(self, status, detail):
+        self.pending_status.setText(detail)
+        if status in {"waiting", "retry", "changed"} and not self._quitting:
+            self._order_timer.start()
+        if status == "resolved":
+            self.log(f"订单已核对 · {detail}")
+            if not self._quitting:
+                self._push("GPUDesk 订单已核对", detail)
+                self.toast("success", "订单已核对", detail, 8000)
+
+    def _on_pending_worker_finished(self):
+        self._pending_worker = None
+        self.check_pending_btn.setEnabled(True)
+        self.clear_pending_btn.setEnabled(True)
+
     def _clear_pending(self):
         if any(not w.cfg.dry_run for w in self.grab_tasks.active) or any(
             w.clone is not None for w in self.instance_page.tasks.active
         ):
             self.toast("warning", "请先停止运行中的自动租用或克隆")
             return
+        try:
+            record = core.pending_order()
+        except (OSError, sqlite3.Error):
+            self.toast("error", "无法读取待核对记录")
+            return
+        if record is None:
+            self.toast("info", "没有待核对订单")
+            return
         box = MessageBox("清除待确认订单", "请先在 AutoDL 核对实例列表和账单，再恢复自动租用。", self)
         box.yesButton.setText("已核对，清除")
         box.cancelButton.setText("取消")
         if box.exec():
             try:
-                core.clear_pending_order()
+                core.clear_pending_order(record)
+                self._order_timer.stop()
+                self.pending_status.setText("待核对记录已手动清除。")
                 self.toast("success", "待确认状态已清除")
             except (OSError, RuntimeError, sqlite3.Error) as exc:
                 self.toast("error", "无法清除", str(exc))
@@ -1262,6 +1345,7 @@ class MainWindow(FluentWindow):
             return
         self.token = token
         self._check_token()
+        self._query_pending_order()
 
     def _check_token(self):
         self.token_status.setText("验证中…")
@@ -1602,6 +1686,7 @@ class MainWindow(FluentWindow):
         self.log(f"自动租用已停止：{detail}")
         self._push("AutoDL 自动租用已停止", detail)
         self.toast("error", "自动租用已停止", detail, 8000)
+        self._query_pending_order()
 
     def _on_auth_failed(self, err: str):
         self.sender().final_status = f"登录失效 · {err}"
@@ -1622,6 +1707,7 @@ class MainWindow(FluentWindow):
 
     def _quit(self):
         self._quitting = True
+        self._order_timer.stop()
         self.grab_tasks.stop_all()
         self.instance_page.stop()
         self._save_settings()

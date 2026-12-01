@@ -30,6 +30,7 @@ from contextlib import closing, contextmanager
 from datetime import datetime
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
+from uuid import uuid4
 
 import requests
 
@@ -91,13 +92,30 @@ def order_lock():
         yield
 
 
-def order_guard(submit):
+def _init_order_db(db):
+    db.execute("CREATE TABLE IF NOT EXISTS pending_order (id INTEGER PRIMARY KEY CHECK (id = 1), details TEXT)")
+    if "details" not in {row[1] for row in db.execute("PRAGMA table_info(pending_order)")}:
+        db.execute("ALTER TABLE pending_order ADD COLUMN details TEXT")
+
+
+def new_order_record(kind, machine_id, gpu, num, source_uuid=""):
+    return {
+        "name": f"GPUDesk-{uuid4().hex[:12]}",
+        "kind": kind,
+        "machine_id": machine_id,
+        "gpu": gpu,
+        "num": num,
+        "source_uuid": source_uuid,
+    }
+
+
+def order_guard(submit, record=None):
     """Keep a durable pending marker across network failures and application restarts."""
     with order_lock(), closing(sqlite3.connect(APP_DIR / "orders.sqlite3", timeout=5)) as db, db:
-        db.execute("CREATE TABLE IF NOT EXISTS pending_order (id INTEGER PRIMARY KEY CHECK (id = 1))")
+        _init_order_db(db)
         if db.execute("SELECT 1 FROM pending_order").fetchone():
-            raise OrderUncertain("有待核对的租用请求。请先查看 AutoDL 实例列表和账单。") from None
-        db.execute("INSERT INTO pending_order VALUES (1)")
+            raise OrderUncertain("有待核对的订单。请查看「设置 → 租用记录」中的核对状态。") from None
+        db.execute("INSERT INTO pending_order (id, details) VALUES (1, ?)", (json.dumps(record) if record else None,))
         db.commit()
         try:
             result = submit()
@@ -110,19 +128,83 @@ def order_guard(submit):
                 db.execute("DELETE FROM pending_order")
                 db.commit()
                 raise
-            raise OrderUncertain("平台未确认租用结果。请先查看 AutoDL 实例列表和账单。") from None
+            raise OrderUncertain("平台未确认订单结果。请查看订单核对状态。") from None
         except Exception:
-            raise OrderUncertain("租用请求结果未知。请先查看 AutoDL 实例列表和账单。") from None
+            raise OrderUncertain("订单请求结果未知。请查看订单核对状态。") from None
         db.execute("DELETE FROM pending_order")
         return result
 
 
-def clear_pending_order():
+_UNSPECIFIED = object()
+
+
+def clear_pending_order(expected=_UNSPECIFIED):
     if not (APP_DIR / "orders.sqlite3").exists():
         return
     with order_lock(), closing(sqlite3.connect(APP_DIR / "orders.sqlite3", timeout=5)) as db, db:
-        db.execute("CREATE TABLE IF NOT EXISTS pending_order (id INTEGER PRIMARY KEY CHECK (id = 1))")
+        if expected is not _UNSPECIFIED and pending_order() != expected:
+            raise OrderUncertain("待核对记录已变更，请重新查询。")
+        _init_order_db(db)
         db.execute("DELETE FROM pending_order")
+
+
+def pending_order():
+    """Return a stored record, an empty legacy marker, or None when no order is pending."""
+    path = APP_DIR / "orders.sqlite3"
+    if not path.is_file():
+        return None
+    with closing(sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro", uri=True, timeout=5)) as db:
+        columns = {row[1] for row in db.execute("PRAGMA table_info(pending_order)")}
+        if not columns:
+            return None
+        query = "SELECT details FROM pending_order" if "details" in columns else "SELECT NULL FROM pending_order"
+        row = db.execute(query).fetchone()
+    if row is None:
+        return None
+    try:
+        value = json.loads(row[0] or "{}")
+    except (TypeError, ValueError):
+        return {}
+    if not isinstance(value, dict) or not value.get("name") or not value.get("machine_id") or not value.get("num"):
+        return {}
+    return value
+
+
+def reconcile_pending_order(api=None, on_match=None):
+    """Resolve a pending order using a positive exact match, with no paid API calls."""
+    record = pending_order()
+    if record is None:
+        return "empty", "没有待核对订单。"
+    if not record:
+        return "legacy", "旧记录没有实例识别号，请核对 AutoDL 实例列表和账单后手动清除。"
+    name = record["name"]
+    if api is None:
+        return "auth", f"{name} 待核对，请先设置 AutoDL 登录 Token。"
+    matches = [
+        item for item in api.instances(name=name)
+        if item.get("name") == name and item.get("machine_id") == record["machine_id"]
+        and item.get("req_gpu_amount") == record["num"] and item.get("charge_type") == "payg"
+        and item.get("uuid")
+    ]
+    if len(matches) != 1:
+        if matches:
+            return "review", f"{name} 有多个匹配实例，请核对账单后手动处理。"
+        label = "克隆" if record.get("kind") == "clone" else "租用"
+        return "waiting", f"{label} {record.get('gpu', '')} × {record['num']} · {name} 暂未找到，继续查询。"
+    item = matches[0]
+    if on_match:
+        on_match(record, item)
+    with order_lock(), closing(sqlite3.connect(APP_DIR / "orders.sqlite3", timeout=5)) as db, db:
+        current = db.execute("SELECT details FROM pending_order WHERE id = 1").fetchone()
+        if not current or current[0] != json.dumps(record):
+            return "changed", "待核对记录已变更，将重新查询。"
+        db.execute("DELETE FROM pending_order WHERE id = 1")
+    state = {
+        "running": "运行中", "starting": "开机中", "shutdown": "已关机",
+        "create_failed": "创建失败", "created_clone_failed": "克隆失败",
+        "creating": "创建中", "created_clone_success": "克隆完成",
+    }.get(item.get("status"), item.get("status") or "状态未知")
+    return "resolved", f"已找到实例 {item['uuid']}（{state}），订单拦截已解除。"
 
 
 def positive_int(value):
@@ -180,17 +262,20 @@ class AutoDL:
     def user(self) -> dict:
         return self._call("GET", "/user/detail") or {}
 
-    def instances(self, cancelled=lambda: False) -> list[dict]:
+    def instances(self, cancelled=lambda: False, *, name="") -> list[dict]:
         result = {}
         page = 1
         while not cancelled():
-            data = self._call("POST", "/instance", json={
+            body = {
                 "page_index": page, "page_size": 50, "status": [], "charge_type": [],
                 "sub_name": "", "unbind_sub_user": False,
-            })
+            }
+            if name:
+                body["name"] = name
+            data = self._call("POST", "/instance", json=body)
             if not isinstance(data, dict) or not {"list", "result_total"} & data.keys():
                 raise ValueError("无法识别 AutoDL 实例列表")
-            items = data["list"] or []
+            items = data.get("list") or []
             for item in items:
                 if item.get("uuid"):
                     result[item["uuid"]] = item
@@ -271,10 +356,11 @@ class AutoDL:
                 return None
             page += 1
 
-    def create_payg(self, machine_id: str, num: int, image: str, private_image_uuid: str):
+    def create_payg(self, machine_id: str, num: int, image: str, private_image_uuid: str, instance_name=""):
         return self._call("POST", "/order/instance/create/payg", json={
             "instance_info": {
                 "charge_type": "payg",
+                "instance_name": instance_name,
                 "expand_data_disk": 0,
                 "image": image,
                 "machine_id": machine_id,
@@ -289,7 +375,7 @@ class AutoDL:
             },
         })
 
-    def clone_payg(self, source, snapshot, machine_id, num, copy_data, expansion):
+    def clone_payg(self, source, snapshot, machine_id, num, copy_data, expansion, instance_name=""):
         image = snapshot["image"]
         return self._call("POST", "/order/instance/clone/payg", json={
             "instance_uuid": source["uuid"],
@@ -297,7 +383,7 @@ class AutoDL:
                 "machine_id": machine_id,
                 "charge_type": "payg",
                 "req_gpu_amount": num,
-                "instance_name": "",
+                "instance_name": instance_name,
                 "base_image_uuid": image.get("image_name", "") if image.get("image_type") == "public" else "",
                 "private_image_uuid": source.get("private_image_uuid") or "",
                 "reproduction_uuid": source.get("reproduction_uuid") or "",
@@ -459,10 +545,12 @@ def try_grab(api: AutoDL, args, groups, log=log, on_table=None, cancelled=lambda
                 log(f"  [dry-run] 可开 {m['machine_id']} ¥{price:.2f}/h（未下单）")
                 continue
             log(f"  尝试开机 {m['machine_id']} ¥{price:.2f}/h ...")
+            record = new_order_record("rent", m["machine_id"], args.gpu, args.num)
             try:
                 data = order_guard(lambda: None if cancelled() else (
-                    True, api.create_payg(m["machine_id"], args.num, args.image, args.private_image)
-                ))
+                    True, api.create_payg(m["machine_id"], args.num, args.image, args.private_image,
+                                          instance_name=record["name"])
+                ), record)
             except ApiError as exc:
                 if not stock_rejected(exc):
                     raise
@@ -502,7 +590,22 @@ def main() -> int:
     p.add_argument("--list-gpus", action="store_true", help="列出官网型号名后退出")
     p.add_argument("--yes", action="store_true", help="确认允许一次按量租用")
     p.add_argument("--clear-pending", action="store_true", help="核对实例和账单后清除待确认订单")
+    p.add_argument("--check-pending", action="store_true", help="查询并核对有识别号的待确认订单")
     args = p.parse_args()
+    if args.check_pending:
+        token = load_token()
+        try:
+            if token:
+                api = AutoDL(token, sub_user=args.sub_user)
+                with api.s:
+                    state, detail = reconcile_pending_order(api)
+            else:
+                state, detail = reconcile_pending_order()
+        except (AuthError, ApiError, OrderBusy, requests.RequestException, sqlite3.Error, OSError, ValueError) as exc:
+            print(f"查询失败：{exc}")
+            return 3
+        print(detail)
+        return 0 if state in {"empty", "resolved"} else 3
     if args.clear_pending:
         if not args.yes:
             p.error("请先核对 AutoDL 账单和实例列表，再加 --yes 确认")
@@ -545,7 +648,15 @@ def main() -> int:
             log(f"token 失效：{exc}，请重新从浏览器复制")
             notify("AutoDL 抢卡停止", f"token 失效：{exc}", channel, key)
             return 2
-        except (OrderUncertain, ApiError) as exc:
+        except OrderUncertain as exc:
+            log(f"租用停止：{exc}")
+            try:
+                _, detail = reconcile_pending_order(api)
+                log(detail)
+            except (AuthError, ApiError, OrderBusy, requests.RequestException, sqlite3.Error, OSError, ValueError):
+                log("暂时无法核对，请稍后使用 --check-pending。")
+            return 3
+        except ApiError as exc:
             log(f"租用停止：{exc}")
             return 3
         except (requests.RequestException, RuntimeError, ValueError) as exc:

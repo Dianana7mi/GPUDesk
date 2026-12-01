@@ -535,6 +535,8 @@ class InstancePage(QWidget):
         self.window.toast("error", "实例操作已停止", detail, 6500)
         if worker in self.tasks.active:
             self.window._push("AutoDL 实例监控已停止", detail)
+        if worker.clone:
+            self.window._query_pending_order()
 
     def on_finished(self):
         worker = self.sender()

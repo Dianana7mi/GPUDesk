@@ -6,7 +6,7 @@
 
 双击 `GPUDesk.exe`。首次启动默认为提醒模式。退出活动监控前，关闭窗口会缩到系统托盘。可在托盘右键选择「退出」，程序会等待当前网络请求结束。
 
-升级时从托盘退出旧版，再打开 `GPUDesk-3.exe`。新版继续使用当前 Windows 用户的 GPUDesk 设置和网页登录 Token。
+升级时从托盘退出旧版，再打开 `GPUDesk-4.exe`。新版继续使用当前 Windows 用户的 GPUDesk 设置和网页登录 Token。
 
 **并行监控**
 
@@ -29,7 +29,8 @@
 - 在「GPU 库存」按型号和地区看 AutoDL 的空闲量、总量、显存及趋势。双击库存行可查看单机 CPU、内存、CUDA、报价，也可加入指定机器提醒。
 - 「只监控提醒」发现符合条件的资源后推送。晨涧云云主机和云容器也显示在库存表中。
 - 设好卡数、每卡时价上限、地区和公有或私有镜像，切到自动模式，点「添加并开始」后确认。成功提交一台实例后退出任务。报价来自 AutoDL 网页库存接口，最终账单以控制台为准。
-- 如果租用请求结果未知，程序挂起后续自动租用。先检查 AutoDL 实例列表和账单，再到「设置 → 租用记录」清除待确认状态。
+- 新租用和克隆请求使用 `GPUDesk-…` 作为实例识别名称。如果请求结果未知，程序会停止该任务，并每 30 秒查询 AutoDL 实例列表。找到唯一匹配的实例后显示实例 ID 和状态、解除订单拦截。可以直接在控制台查看找到的实例。
+- 在「设置 → 租用记录」可看核对状态和点「立即查询」。实例列表暂未显示匹配记录时会保留拦截。旧版订单缺少实例识别号，需先到 AutoDL 核对实例列表和账单，再点「手动清除」。
 
 **给已有实例开机**
 
@@ -67,6 +68,7 @@ CLI 可列出 AutoDL 型号或运行库存任务，复用桌面保存的登录 T
 .\.venv\Scripts\python.exe gpuhawk_core.py --list-gpus
 .\.venv\Scripts\python.exe gpuhawk_core.py --gpu "RTX 4090" --region "西北B区" --num 1 --max-price 2.50 --dry-run
 .\.venv\Scripts\python.exe gpuhawk_core.py --gpu "RTX 4090" --num 1 --max-price 2.50 --yes
+.\.venv\Scripts\python.exe gpuhawk_core.py --check-pending
 ```
 
 ```powershell
