@@ -322,6 +322,28 @@ class WorkflowTests(unittest.TestCase):
         self.assertEqual(api.machine_online.call_count, 2)
         api.clone_payg.assert_called_once()
 
+    def test_clone_keeps_watching_after_a_definitive_capacity_rejection(self):
+        source = dict(vm(), region_sign="zone", machine_id="source",
+                      usage_info={"data_disk_used_size": 40 * GIB})
+        first = {"machine_id": "target-a", "region_sign": "zone", "gpu_name": "A800",
+                 "gpu_idle_num": 1, "payg_price": 1000, "max_instance_disk_size": 50 * GIB}
+        second = dict(first, machine_id="target-b")
+        settings = CloneSettings("instance-1", "A800", "", 1, 2.0, True, 0, 0)
+        api = unittest.mock.Mock()
+        api.instances.return_value = [source]
+        api.region_groups.return_value = {"zone": ("测试区", ["zone"])}
+        api.instance_snapshot.return_value = {"image": {}}
+        api.machine_pages.side_effect = [[[first]], [[second]]]
+        api.clone_target.side_effect = [first, second]
+        api.machine_online.return_value = True
+        api.clone_payg.side_effect = [core.ApiError("InvalidParams", "目标主机数据盘剩余空间不足"), "new"]
+        logs = []
+        with TemporaryDirectory() as folder, patch.object(core, "APP_DIR", Path(folder)):
+            self.assertEqual(watch_clone(api, settings, Event(), lambda _: None, logs.append)["machine_id"], "target-b")
+            self.assertIsNone(core.pending_order())
+        self.assertTrue(any("磁盘或扩容容量不足" in line and "继续监控" in line for line in logs))
+        self.assertEqual([call.args[2] for call in api.clone_payg.call_args_list], ["target-a", "target-b"])
+
     def test_uncertain_order_persists_reason_and_redacts_auth(self):
         api = unittest.mock.Mock()
         api.instances.return_value = []

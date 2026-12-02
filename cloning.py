@@ -144,6 +144,19 @@ def matching_host(machine, source, snapshot, signs, settings):
     return not host_rejection(machine, source, snapshot, signs, settings)
 
 
+def clone_capacity_rejection(error):
+    if stock_rejected(error):
+        return "空闲 GPU 或库存不足"
+    if error.code != "InvalidParams":
+        return ""
+    message = "".join(str(error.message).split())
+    if re.search(r"(?:磁盘|硬盘|数据盘|存储|扩容|剩余空间|剩余容量).{0,12}(?:不足|不够|已满|超限)", message):
+        return "磁盘或扩容容量不足"
+    if re.search(r"(?:实例(?:创建)?(?:名额|数量|个数|配额)|绑定实例).{0,12}(?:不足|已满|上限|超限)", message):
+        return "主机实例名额不足"
+    return ""
+
+
 def watch_clone(api, settings, stop, report, log, coordinator=None):
     coordinator = coordinator or CloneCoordinator()
 
@@ -236,9 +249,10 @@ def watch_clone(api, settings, stop, report, log, coordinator=None):
                             return None
                         coordinator.inflight[settings.source_uuid] = uuid
                     except ApiError as exc:
-                        if not stock_rejected(exc):
+                        reason = clone_capacity_rejection(exc)
+                        if not reason:
                             raise
-                        log("该主机空卡已被占用，继续监控。")
+                        log(f"AutoDL 拒绝目标主机 {machine_id}：{reason}。继续监控。")
                         continue
                     finally:
                         coordinator.lock.release()
