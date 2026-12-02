@@ -66,8 +66,10 @@ class AuthError(RuntimeError):
 
 
 class ApiError(RuntimeError):
-    def __init__(self, code, message):
+    def __init__(self, code, message, request_id=None):
         self.code = code
+        self.message = message
+        self.request_id = request_id
         super().__init__(f"{code}: {message}")
 
 
@@ -109,6 +111,33 @@ def new_order_record(kind, machine_id, gpu, num, source_uuid=""):
     }
 
 
+def _order_failure(exc):
+    if isinstance(exc, ApiError):
+        text = re.sub(r"https?://\S+|(?i:Bearer)\s+\S+|eyJ[\w-]+\.[\w-]+\.[\w-]+",
+                      "[已隐藏]", f"{exc.code}: {exc.message}")
+        detail = " ".join(text.split())[:220]
+        if exc.request_id and re.fullmatch(r"[\w-]{1,100}", str(exc.request_id)):
+            detail += f" · 请求 ID {exc.request_id}"
+        return f"AutoDL 返回 {detail}"
+    if isinstance(exc, requests.HTTPError) and exc.response is not None:
+        prefix = f"AutoDL 返回 HTTP {exc.response.status_code}"
+        try:
+            body = exc.response.json()
+        except ValueError:
+            return prefix
+        if isinstance(body, dict) and body.get("msg"):
+            detail = _order_failure(ApiError(body.get("code"), body["msg"], body.get("request_id")))
+            return f"{prefix} · {detail.removeprefix('AutoDL 返回 ')}"
+        return prefix
+    if isinstance(exc, requests.Timeout):
+        return "提交请求超时"
+    if isinstance(exc, requests.ConnectionError):
+        return "提交时网络连接中断"
+    if isinstance(exc, ValueError):
+        return "AutoDL 响应缺少有效的订单结果或实例 ID"
+    return f"提交时发生 {type(exc).__name__}"
+
+
 def order_guard(submit, record=None):
     """Keep a durable pending marker across network failures and application restarts."""
     with order_lock(), closing(sqlite3.connect(APP_DIR / "orders.sqlite3", timeout=5)) as db, db:
@@ -119,18 +148,19 @@ def order_guard(submit, record=None):
         db.commit()
         try:
             result = submit()
-        except AuthError:
-            db.execute("DELETE FROM pending_order")
-            db.commit()
-            raise
-        except ApiError as exc:
-            if stock_rejected(exc) or exc.code in {"TORecharge", "TORealName", "InvalidParams", "PermissionDenied"}:
+        except Exception as exc:
+            if isinstance(exc, AuthError) or isinstance(exc, ApiError) and (
+                stock_rejected(exc) or exc.code in {"TORecharge", "TORealName", "InvalidParams", "PermissionDenied"}
+            ):
                 db.execute("DELETE FROM pending_order")
                 db.commit()
                 raise
-            raise OrderUncertain("平台未确认订单结果。请查看订单核对状态。") from None
-        except Exception:
-            raise OrderUncertain("订单请求结果未知。请查看订单核对状态。") from None
+            reason = _order_failure(exc)
+            if record:
+                db.execute("UPDATE pending_order SET details = ? WHERE id = 1",
+                           (json.dumps({**record, "failure": reason}),))
+                db.commit()
+            raise OrderUncertain(f"{reason}。订单结果待核对。") from None
         db.execute("DELETE FROM pending_order")
         return result
 
@@ -190,7 +220,10 @@ def reconcile_pending_order(api=None, on_match=None):
         if matches:
             return "review", f"{name} 有多个匹配实例，请核对账单后手动处理。"
         label = "克隆" if record.get("kind") == "clone" else "租用"
-        return "waiting", f"{label} {record.get('gpu', '')} × {record['num']} · {name} 暂未找到，继续查询。"
+        detail = f"{label} {record.get('gpu', '')} × {record['num']} · {name} 暂未找到，继续查询。"
+        if record.get("failure"):
+            detail += f" 提交时：{record['failure']}"
+        return "waiting", detail
     item = matches[0]
     if on_match:
         on_match(record, item)
@@ -238,7 +271,7 @@ class AutoDL:
             return body.get("data")
         if body.get("code") == "AuthorizeFailed":
             raise AuthError(body.get("msg") or "登录态失效")
-        raise ApiError(body.get("code"), body.get("msg") or "平台未返回详情")
+        raise ApiError(body.get("code"), body.get("msg") or "平台未返回详情", body.get("request_id"))
 
     def gpu_catalog(self) -> dict[str, int]:
         """{型号: 显存字节数}，按官网排序。"""
@@ -337,6 +370,14 @@ class AutoDL:
             yield items
             if not items or page >= int(data.get("max_page") or 1):
                 return
+
+    def clone_target(self, signs, gpu, num, machine_id):
+        items = self._machine_page(signs, gpu, num, machine_id=machine_id).get("list") or []
+        return next((item for item in items if item.get("machine_id") == machine_id), None)
+
+    def machine_online(self, machine_id):
+        state = self._call("POST", "/machine/check_machine_online", json={"machine_id": machine_id})
+        return not (type(state) is int and state in (0, 1))
 
     def machines(self, signs: list[str], gpu: str, num: int) -> list[dict]:
         result = []

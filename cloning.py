@@ -79,45 +79,69 @@ def _cuda_version(value):
     return (int(parts[1]), int(parts[2])) if parts else None
 
 
-def matching_host(machine, source, snapshot, signs, settings):
+def _source_disk_bytes(source, snapshot, expansion):
+    for row in (source, snapshot):
+        usage = row.get("usage_info") or {}
+        used = usage.get("data_disk_used_size")
+        if positive_int(used) or (type(used) is int and used == 0 and positive_int(usage.get("data_disk_total_size"))):
+            return used
+    for row in (source, snapshot):
+        capacity = positive_int((row.get("usage_info") or {}).get("data_disk_total_size"))
+        if capacity:
+            return capacity
+    source_base = positive_int((snapshot.get("machine_info_snapshot") or {}).get("max_instance_disk_size"))
+    return source_base + expansion if source_base else None
+
+
+def host_rejection(machine, source, snapshot, signs, settings):
     machine_id = machine.get("machine_id")
     if not machine_id or machine_id == source.get("machine_id"):
-        return False
+        return "不是可用的目标主机"
     if settings.machine_id and machine_id != settings.machine_id:
-        return False
+        return "与指定主机不同"
     if machine.get("region_sign") not in signs or machine.get("gpu_name") != settings.gpu:
-        return False
+        return "地区或型号不匹配"
     if machine.get("on_line") in (3, 4, 5, 6):
-        return False
+        return "目标主机维护或下架"
     if (positive_int(machine.get("gpu_idle_num")) or 0) < settings.num:
-        return False
+        return "同机空闲 GPU 数不足"
+    limit, bound = machine.get("max_instance_num"), machine.get("binding_instance_num")
+    if type(limit) is int and type(bound) is int and bound >= limit:
+        return f"目标主机实例名额已满（{bound}/{limit}）"
     if not (price := positive_int(machine.get("payg_price"))) or (
         settings.hourly_cap and price * settings.num > round(settings.hourly_cap * 1000)
     ):
-        return False
+        return "时价未知或超过上限"
     rent_mode = machine.get("rent_mode")
     if rent_mode:
         match = re.search(r"\d+", str(rent_mode))
         if not match or int(match[0]) <= 0:
-            return False
+            return "无法确认目标主机的起租卡数"
         minimum = int(match[0])
         if settings.num < minimum or (not str(rent_mode).startswith("Base") and settings.num % minimum):
-            return False
-    if settings.expansion > (positive_int(machine.get("max_data_disk_expand_size")) or 0):
-        return False
+            return "卡数不满足目标主机的起租要求"
+    available_expansion = positive_int(machine.get("max_data_disk_expand_size")) or 0
+    if settings.expansion > available_expansion:
+        return f"目标主机剩余可扩容 {available_expansion / GIB:g} GiB，少于所需 {settings.expansion / GIB:g} GiB"
     if settings.copy_data:
-        source_machine = snapshot.get("machine_info_snapshot") or {}
-        source_base = positive_int(source_machine.get("max_instance_disk_size"))
+        needed = _source_disk_bytes(source, snapshot, settings.expansion)
         target_base = positive_int(machine.get("max_instance_disk_size"))
-        if source_base and target_base and target_base < source_base:
-            return False
+        if needed is None or target_base is None:
+            return "平台未提供足够的数据盘容量信息"
+        target_total = target_base + settings.expansion
+        if target_total < needed:
+            return f"目标数据盘 {target_total / GIB:g} GiB，小于源数据所需 {needed / GIB:g} GiB"
     image = snapshot["image"]
     for key in ("cpu_arch", "chip_corp"):
         if image.get(key) and machine.get(key) and str(image[key]).lower() != str(machine[key]).lower():
-            return False
-    cuda = _cuda_version(image.get("cuda"))
+            return "源镜像与目标主机的架构或硬件厂商不兼容"
+    cuda = _cuda_version(image.get("cuda_version") or image.get("cuda"))
     maximum = _cuda_version(machine.get("highest_cuda_version"))
-    return not (cuda and maximum and maximum < cuda)
+    return "目标主机 CUDA 版本低于源镜像要求" if cuda and maximum and maximum < cuda else ""
+
+
+def matching_host(machine, source, snapshot, signs, settings):
+    return not host_rejection(machine, source, snapshot, signs, settings)
 
 
 def watch_clone(api, settings, stop, report, log, coordinator=None):
@@ -154,17 +178,19 @@ def watch_clone(api, settings, stop, report, log, coordinator=None):
     rounds = 0
     while not stop.is_set():
         rounds += 1
+        skipped = set()
         try:
             for batch in api.machine_pages(
                 signs, settings.gpu, settings.num, settings.machine_id, stop.is_set
             ):
-                candidates = sorted(
-                    (m for m in batch if matching_host(m, source, snapshot, signs, settings)),
-                    key=lambda m: m["payg_price"],
-                )
-                for machine in candidates:
+                candidates = []
+                for machine in batch:
+                    if reason := host_rejection(machine, source, snapshot, signs, settings):
+                        skipped.add(reason)
+                    else:
+                        candidates.append(machine)
+                for machine in sorted(candidates, key=lambda m: m["payg_price"]):
                     machine_id = machine["machine_id"]
-                    hourly = machine["payg_price"] * settings.num / 1000
                     if not coordinator.lock.acquire(blocking=False):
                         raise CloneWaiting("另一条克隆任务正在提交，等待下一轮。")
                     try:
@@ -178,6 +204,17 @@ def watch_clone(api, settings, stop, report, log, coordinator=None):
                             settings.copy_data and (current.get("expand_data_disk_size") or 0) != settings.expansion
                         ):
                             raise RuntimeError("源实例地区或数据盘配置已变更，请重新加载后确认。")
+                        fresh = api.clone_target(signs, settings.gpu, settings.num, machine_id)
+                        if fresh is None:
+                            skipped.add("目标主机或所需空闲 GPU 已不可用")
+                            continue
+                        if reason := host_rejection(fresh, current, snapshot, signs, settings):
+                            skipped.add(reason)
+                            continue
+                        if not api.machine_online(machine_id):
+                            skipped.add("目标主机未通过 AutoDL 在线检查")
+                            continue
+                        hourly = fresh["payg_price"] * settings.num / 1000
                         log(f"发现 {machine.get('machine_alias') or machine_id}，GPU ¥{hourly:.3f}/时，正在提交克隆。")
                         record = new_order_record("clone", machine_id, settings.gpu, settings.num, settings.source_uuid)
 
@@ -217,6 +254,7 @@ def watch_clone(api, settings, stop, report, log, coordinator=None):
         except requests.RequestException:
             log("查询库存失败，将在下一轮重试。")
         if rounds == 1 or rounds % 10 == 0:
-            log(f"第 {rounds} 轮，暂未找到符合配置的空卡。")
+            detail = " · " + "；".join(sorted(skipped)[:4]) if skipped else ""
+            log(f"第 {rounds} 轮，暂未找到符合配置的主机{detail}。")
         stop.wait(settings.interval)
     return None

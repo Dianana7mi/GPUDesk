@@ -11,7 +11,7 @@ from unittest.mock import patch
 import requests
 
 import gpuhawk_core as core
-from cloning import CloneCoordinator, CloneSettings, matching_host, watch_clone
+from cloning import GIB, CloneCoordinator, CloneSettings, host_rejection, matching_host, watch_clone
 from instances import watch_instance
 
 
@@ -118,10 +118,12 @@ class WorkflowTests(unittest.TestCase):
         api.s.close()
 
     def test_clone_waits_for_selected_host_and_submits_once(self):
-        source = dict(vm(), region_sign="region-1", machine_id="old")
-        snapshot = {"image": {"image_type": "public", "image_name": "torch", "cuda": 124}}
+        source = dict(vm(), region_sign="region-1", machine_id="old",
+                      usage_info={"data_disk_used_size": 10 * GIB})
+        snapshot = {"image": {"image_type": "public", "image_name": "torch", "cuda_version": 124}}
         old = {"machine_id": "old", "region_sign": "region-1", "gpu_name": "RTX 4090",
-               "gpu_idle_num": 4, "payg_price": 1000, "highest_cuda_version": "12.9"}
+               "gpu_idle_num": 4, "payg_price": 1000, "highest_cuda_version": "12.9",
+               "max_instance_disk_size": 50 * GIB}
         selected = dict(old, machine_id="target")
         other = dict(old, machine_id="other")
         settings = CloneSettings("instance-1", "RTX 4090", "target", 2, 2.0, True, 0, 0)
@@ -133,6 +135,8 @@ class WorkflowTests(unittest.TestCase):
             old, other, dict(selected, gpu_idle_num=1), dict(selected, payg_price=1001),
             dict(selected, highest_cuda_version="12.3"),
         ]], [[selected]]]
+        api.clone_target.return_value = selected
+        api.machine_online.return_value = True
         api.clone_payg.return_value = "new-instance"
         with TemporaryDirectory() as folder, patch.object(core, "APP_DIR", Path(folder)):
             result = watch_clone(api, settings, Event(), lambda _: None, lambda _: None)
@@ -168,11 +172,12 @@ class WorkflowTests(unittest.TestCase):
         api.s.close()
 
     def test_clone_tasks_for_one_source_wait_until_previous_copy_finishes(self):
-        source = dict(vm(), region_sign="zone", machine_id="source")
+        source = dict(vm(), region_sign="zone", machine_id="source",
+                      usage_info={"data_disk_used_size": 10 * GIB})
         target = dict(vm(), uuid="previous", status="running")
         copying = dict(target, additional_info={"copy_data_disk_after_clone_status": "Running"})
         host = {"machine_id": "other", "region_sign": "zone", "gpu_name": "RTX 5090",
-                "gpu_idle_num": 2, "payg_price": 1500}
+                "gpu_idle_num": 2, "payg_price": 1500, "max_instance_disk_size": 50 * GIB}
         settings = CloneSettings("instance-1", "RTX 5090", "", 2, 4.0, True, 0, 0)
         coordinator = CloneCoordinator()
         coordinator.inflight["instance-1"] = "previous"
@@ -181,6 +186,8 @@ class WorkflowTests(unittest.TestCase):
         api.region_groups.return_value = {"zone": ("测试区", ["zone"])}
         api.instance_snapshot.return_value = {"image": {"image_type": "public", "image_name": "torch"}}
         api.machine_pages.side_effect = lambda *_: iter([[host]])
+        api.clone_target.return_value = host
+        api.machine_online.return_value = True
         api.clone_payg.return_value = "next"
         logs = []
         with TemporaryDirectory() as folder, patch.object(core, "APP_DIR", Path(folder)):
@@ -262,15 +269,71 @@ class WorkflowTests(unittest.TestCase):
             with self.assertRaises(core.OrderUncertain):
                 core.order_guard(unittest.mock.Mock(side_effect=requests.Timeout), record)
 
-        def match_replaced_order(_record, _item):
-            core.clear_pending_order(old)
+        def match_replaced_order(record, _item):
+            core.clear_pending_order(record)
             record_timeout(latest)
 
         with TemporaryDirectory() as folder, patch.object(core, "APP_DIR", Path(folder)):
             record_timeout(old)
             api.instances.return_value = [dict(vm("running"), name=old["name"], machine_id="target")]
             self.assertEqual(core.reconcile_pending_order(api, match_replaced_order)[0], "changed")
-            self.assertEqual(core.pending_order(), latest)
+            self.assertEqual(core.pending_order(), {**latest, "failure": "提交请求超时"})
+
+    def test_clone_checks_used_bytes_expansion_and_host_instance_slots(self):
+        source = {"machine_id": "source", "usage_info": {"data_disk_used_size": 65 * GIB}}
+        snapshot = {"image": {"cuda_version": "12.4"},
+                    "machine_info_snapshot": {"max_instance_disk_size": 100 * GIB}}
+        settings = CloneSettings("instance-1", "A800", "", 1, 2, True, 20 * GIB, 0)
+        machine = {"machine_id": "target", "region_sign": "zone", "gpu_name": "A800", "gpu_idle_num": 1,
+                   "payg_price": 1000, "max_instance_num": 3, "binding_instance_num": 2,
+                   "max_instance_disk_size": 50 * GIB, "max_data_disk_expand_size": 20 * GIB,
+                   "highest_cuda_version": "12.4"}
+        self.assertTrue(matching_host(machine, source, snapshot, ["zone"], settings))
+        for update, message in [
+            ({"binding_instance_num": 3}, "实例名额已满"),
+            ({"max_data_disk_expand_size": 19 * GIB}, "剩余可扩容"),
+            ({"max_instance_disk_size": 40 * GIB}, "小于源数据"),
+            ({"max_instance_disk_size": 0}, "容量信息"),
+            ({"highest_cuda_version": "12.3"}, "CUDA"),
+        ]:
+            with self.subTest(update=update):
+                self.assertIn(message, host_rejection(dict(machine, **update), source, snapshot, ["zone"], settings))
+        self.assertIn("小于源数据", host_rejection(machine, {"machine_id": "source"}, snapshot, ["zone"], settings))
+
+    def test_clone_rechecks_disk_and_online_state_before_paid_request(self):
+        source = dict(vm(), region_sign="zone", machine_id="source",
+                      usage_info={"data_disk_used_size": 40 * GIB})
+        candidate = {"machine_id": "target", "region_sign": "zone", "gpu_name": "A800",
+                     "gpu_idle_num": 1, "payg_price": 1500, "max_instance_disk_size": 50 * GIB}
+        settings = CloneSettings("instance-1", "A800", "", 1, 2.0, True, 0, 0)
+        api = unittest.mock.Mock()
+        api.instances.return_value = [source]
+        api.region_groups.return_value = {"zone": ("测试区", ["zone"])}
+        api.instance_snapshot.return_value = {"image": {}}
+        api.machine_pages.side_effect = lambda *_: iter([[candidate]])
+        api.clone_target.side_effect = [dict(candidate, max_instance_disk_size=30 * GIB), candidate, candidate]
+        api.machine_online.side_effect = [False, True]
+        api.clone_payg.return_value = "new"
+        logs = []
+        with TemporaryDirectory() as folder, patch.object(core, "APP_DIR", Path(folder)):
+            self.assertEqual(watch_clone(api, settings, Event(), lambda _: None, logs.append)["uuid"], "new")
+        self.assertTrue(any("小于源数据" in line for line in logs))
+        self.assertEqual(api.clone_target.call_count, 3)
+        self.assertEqual(api.machine_online.call_count, 2)
+        api.clone_payg.assert_called_once()
+
+    def test_uncertain_order_persists_reason_and_redacts_auth(self):
+        api = unittest.mock.Mock()
+        api.instances.return_value = []
+        record = core.new_order_record("clone", "target", "A800", 1, "source")
+        error = core.ApiError("ServerError", "目标主机数据盘空间不足 Bearer hidden-test-secret", "request-123")
+        with TemporaryDirectory() as folder, patch.object(core, "APP_DIR", Path(folder)):
+            with self.assertRaisesRegex(core.OrderUncertain, "目标主机数据盘空间不足"):
+                core.order_guard(unittest.mock.Mock(side_effect=error), record)
+            current = core.pending_order()
+            self.assertIn("request-123", current["failure"])
+            self.assertNotIn("hidden-test-secret", current["failure"])
+            self.assertIn("目标主机数据盘空间不足", core.reconcile_pending_order(api)[1])
 
 
 if __name__ == "__main__":
